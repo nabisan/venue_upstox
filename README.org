@@ -1,0 +1,22 @@
+#+OPTIONS: ^:nil
+
+venue_upstox: Upstox market data for venue::shell::run.
+
+Feed is a sans-IO adapter for Market Data Feed V3 in full mode. It subscribes
+on every link up and turns each protobuf depth update into a venue book
+snapshot. Api authorizes a single-use feed URL and searches instruments.
+Orders are rejected as unsupported.
+
+The access token is read from ~/.config/venue/upstox/live, mode 600:
+
+#+begin_example
+access_token <token>
+#+end_example
+
+Architectures: x86_64, arm64.
+
+#+begin_src sh
+make check
+#+end_src
+
+MIT, see LICENSE.
