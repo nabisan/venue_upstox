@@ -1,6 +1,6 @@
 # protowire from its git tag
 
-- STATUS: OPEN
+- STATUS: CLOSED
 - PRIORITY: 70
 - TAGS: release
 

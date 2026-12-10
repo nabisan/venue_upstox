@@ -1,4 +1,4 @@
-## Unreleased
+## Release v0.1.0
 
 - `Feed`: Market Data Feed V3 adapter in full mode; depth quotes become
   `MarketEvent::Book` snapshots stamped with `currentTs`.
