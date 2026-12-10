@@ -1,7 +1,7 @@
 use expect_test::expect;
 use venue::VenueId;
 use venue_upstox::Credentials;
-use venue_upstox::rest::{failure, listing, parse_authorize, parse_search};
+use venue_upstox::rest::{atm, failure, listing, parse_authorize, parse_options, parse_search};
 
 pub fn credentials() {
     for text in [
@@ -125,4 +125,86 @@ pub fn failures() {
     );
 }
 
-expect_test::main!(credentials, authorize, search, failures);
+const OPTIONS: &str = r#"{
+  "status": "success",
+  "data": [
+    {"name": "RELIANCE INDUSTRIES LTD", "segment": "NSE_FO", "exchange": "NSE",
+     "expiry": "2026-12-29", "weekly": false, "instrument_key": "NSE_FO|71001",
+     "exchange_token": "71001", "trading_symbol": "RELIANCE 1300 CE 29 DEC 26",
+     "tick_size": 5.0, "lot_size": 500, "instrument_type": "CE",
+     "underlying_key": "NSE_EQ|INE002A01018", "underlying_type": "EQUITY",
+     "underlying_symbol": "RELIANCE", "strike_price": 1300.0},
+    {"name": "RELIANCE INDUSTRIES LTD", "segment": "NSE_FO", "exchange": "NSE",
+     "expiry": "2026-12-29", "weekly": false, "instrument_key": "NSE_FO|71002",
+     "exchange_token": "71002", "trading_symbol": "RELIANCE 1300 PE 29 DEC 26",
+     "tick_size": 5.0, "lot_size": 500, "instrument_type": "PE",
+     "underlying_key": "NSE_EQ|INE002A01018", "underlying_type": "EQUITY",
+     "underlying_symbol": "RELIANCE", "strike_price": 1300.0},
+    {"name": "RELIANCE INFRA", "segment": "NSE_FO", "exchange": "NSE",
+     "expiry": "2026-12-29", "weekly": false, "instrument_key": "NSE_FO|72001",
+     "exchange_token": "72001", "trading_symbol": "RELINFRA 262.5 CE 29 DEC 26",
+     "tick_size": 5, "lot_size": 1300, "instrument_type": "CE",
+     "underlying_key": "NSE_EQ|INE036A01016", "underlying_type": "EQUITY",
+     "underlying_symbol": "RELINFRA", "strike_price": 262.5}
+  ],
+  "meta_data": {"page": {"page_number": 1, "total_pages": 1, "records": 30, "total_records": 3}}
+}"#;
+
+pub fn options() {
+    let found = parse_options(OPTIONS).expect("options");
+    for c in &found {
+        println!(
+            "{} {} {:?} strike {} expiry {} tick {} of {}",
+            c.key, c.symbol, c.right, c.strike, c.expiry, c.tick, c.underlying
+        );
+    }
+    match atm(&found, "NSE_FO", "RELIANCE") {
+        Ok((call, put)) => {
+            println!("{:?}", call.listing(VenueId(3)));
+            println!("{:?}", put.listing(VenueId(3)));
+        }
+        Err(e) => println!("{e}"),
+    }
+    println!("{:?}", atm(&found, "NSE_FO", "RELINFRA").err());
+    println!("{:?}", atm(&found, "NSE_FO", "SBIN").err());
+    println!("{:?}", atm(&found, "BSE_FO", "RELIANCE").err());
+    let twice = [found[0].clone(), found[0].clone(), found[1].clone()];
+    println!("{:?}", atm(&twice, "NSE_FO", "RELIANCE").err());
+    let mut apart = found.clone();
+    apart[1].strike = apart[2].strike;
+    println!("{:?}", atm(&apart, "NSE_FO", "RELIANCE").err());
+    let mut long = found[0].clone();
+    "RELIANCE INDUSTRIES 1300 CE 29 DEC 26".clone_into(&mut long.symbol);
+    println!("{:?}", long.listing(VenueId(3)).err());
+    for body in [
+        OPTIONS.replace("\"CE\"", "\"FUT\""),
+        OPTIONS.replace("1300.0", "0"),
+        OPTIONS.replace("5.0", "0"),
+        OPTIONS.replace("\"success\"", "\"error\""),
+        r#"{"status":"success","data":[{"segment":"NSE_FO"}]}"#.to_owned(),
+    ] {
+        println!("{:?}", parse_options(&body).err());
+    }
+    expect!(
+        r#"
+        NSE_FO|71001 RELIANCE 1300 CE 29 DEC 26 Call strike 1300.000000000 expiry 2026-12-29 tick 0.050000000 of RELIANCE
+        NSE_FO|71002 RELIANCE 1300 PE 29 DEC 26 Put strike 1300.000000000 expiry 2026-12-29 tick 0.050000000 of RELIANCE
+        NSE_FO|72001 RELINFRA 262.5 CE 29 DEC 26 Call strike 262.500000000 expiry 2026-12-29 tick 0.050000000 of RELINFRA
+        Ok(Listing { id: InstrumentId { venue: VenueId(3), symbol: "RELIANCE 1300 CE 29 DEC 26" }, key: "NSE_FO|71001", tick: Fixed<9>(0.050000000) })
+        Ok(Listing { id: InstrumentId { venue: VenueId(3), symbol: "RELIANCE 1300 PE 29 DEC 26" }, key: "NSE_FO|71002", tick: Fixed<9>(0.050000000) })
+        Some("NSE_FO RELINFRA: no put")
+        Some("NSE_FO SBIN: no call")
+        Some("BSE_FO RELIANCE: no call")
+        Some("NSE_FO RELIANCE: more than one call")
+        Some("NSE_FO RELIANCE: call and put differ in strike or expiry")
+        Some("RELIANCE INDUSTRIES 1300 CE 29 DEC 26: not a symbol")
+        Some("options: NSE_FO|71001: instrument_type FUT")
+        Some("options: NSE_FO|71001: strike_price not positive")
+        Some("options: NSE_FO|71001: tick_size not positive")
+        Some("options: status error")
+        Some("options: 1:48: data[0]: missing field \"instrument_key\"")
+        "#
+    );
+}
+
+expect_test::main!(credentials, authorize, search, options, failures);

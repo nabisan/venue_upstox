@@ -4,5 +4,4 @@
 - PRIORITY: 30
 - TAGS:
 
-full_d30 (Upstox Plus) and option_greeks modes, and Subscribe and Unsubscribe
-commands instead of a fixed listing.
+full_d30 (Upstox Plus) and option_greeks modes.

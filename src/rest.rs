@@ -6,7 +6,7 @@ use async_ssl::Roots;
 use async_unix::Handle;
 use fixed::{Fixed, Rounding};
 use jsonaf::OfJson;
-use venue::{InstrumentId, Px, Symbol, VenueId};
+use venue::{InstrumentId, Px, Right, Symbol, VenueId};
 
 use crate::credentials::Credentials;
 use crate::feed::Listing;
@@ -36,6 +36,19 @@ struct Row {
     instrument_key: String,
     trading_symbol: String,
     tick_size: Px,
+}
+
+#[derive(OfJson)]
+#[json(allow_extra_fields)]
+struct OptionRow {
+    segment: String,
+    instrument_key: String,
+    trading_symbol: String,
+    tick_size: Px,
+    instrument_type: String,
+    underlying_symbol: String,
+    strike_price: Px,
+    expiry: String,
 }
 
 #[derive(OfJson)]
@@ -75,6 +88,32 @@ pub struct Found {
     pub tick: Px,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Contract {
+    pub segment: String,
+    pub key: String,
+    pub symbol: String,
+    pub tick: Px,
+    pub underlying: String,
+    pub right: Right,
+    pub strike: Px,
+    pub expiry: String,
+}
+
+impl Contract {
+    pub fn listing(&self, venue: VenueId) -> Result<Listing, String> {
+        Ok(Listing {
+            id: InstrumentId {
+                venue,
+                symbol: Symbol::new(&self.symbol)
+                    .ok_or_else(|| format!("{}: not a symbol", self.symbol))?,
+            },
+            key: self.key.clone(),
+            tick: self.tick,
+        })
+    }
+}
+
 pub fn failure(status: u16, body: &str) -> String {
     let parts: Vec<String> = jsonaf::from_str::<Failure>(body)
         .map(|f| f.errors)
@@ -104,19 +143,82 @@ pub fn parse_authorize(body: &str) -> Result<Authorized, String> {
         .map_err(|_| "authorize: redirect is not a websocket url".to_owned())
 }
 
+fn rupees(paise: Px) -> Option<Px> {
+    let hundred = Fixed::<0>::from_int(PAISE)?;
+    paise
+        .div::<0, 9>(hundred, Rounding::Nearest)
+        .filter(|t| t.is_positive())
+}
+
+pub fn parse_options(body: &str) -> Result<Vec<Contract>, String> {
+    let e =
+        jsonaf::from_str::<Envelope<Vec<OptionRow>>>(body).map_err(|e| format!("options: {e}"))?;
+    if e.status != "success" {
+        return Err(format!("options: status {}", e.status));
+    }
+    e.data
+        .into_iter()
+        .map(|r| {
+            let key = r.instrument_key;
+            let tick = rupees(r.tick_size)
+                .ok_or_else(|| format!("options: {key}: tick_size not positive"))?;
+            let right = match r.instrument_type.as_str() {
+                "CE" => Right::Call,
+                "PE" => Right::Put,
+                other => return Err(format!("options: {key}: instrument_type {other}")),
+            };
+            if !r.strike_price.is_positive() {
+                return Err(format!("options: {key}: strike_price not positive"));
+            }
+            Ok(Contract {
+                segment: r.segment,
+                key,
+                symbol: r.trading_symbol,
+                tick,
+                underlying: r.underlying_symbol,
+                right,
+                strike: r.strike_price,
+                expiry: r.expiry,
+            })
+        })
+        .collect()
+}
+
+pub fn atm<'a>(
+    found: &'a [Contract],
+    segment: &str,
+    underlying: &str,
+) -> Result<(&'a Contract, &'a Contract), String> {
+    let one = |right: Right, name: &str| {
+        let mut hits = found
+            .iter()
+            .filter(|c| c.segment == segment && c.underlying == underlying && c.right == right);
+        let hit = hits
+            .next()
+            .ok_or_else(|| format!("{segment} {underlying}: no {name}"))?;
+        if hits.next().is_some() {
+            return Err(format!("{segment} {underlying}: more than one {name}"));
+        }
+        Ok(hit)
+    };
+    let (call, put) = (one(Right::Call, "call")?, one(Right::Put, "put")?);
+    if call.strike != put.strike || call.expiry != put.expiry {
+        return Err(format!(
+            "{segment} {underlying}: call and put differ in strike or expiry"
+        ));
+    }
+    Ok((call, put))
+}
+
 pub fn parse_search(body: &str) -> Result<Vec<Found>, String> {
     let e = jsonaf::from_str::<Envelope<Vec<Row>>>(body).map_err(|e| format!("search: {e}"))?;
     if e.status != "success" {
         return Err(format!("search: status {}", e.status));
     }
-    let hundred = Fixed::<0>::from_int(PAISE).ok_or("search: tick scale")?;
     e.data
         .into_iter()
         .map(|r| {
-            let tick = r
-                .tick_size
-                .div::<0, 9>(hundred, Rounding::Nearest)
-                .filter(|t| t.is_positive())
+            let tick = rupees(r.tick_size)
                 .ok_or_else(|| format!("search: {}: tick_size not positive", r.instrument_key))?;
             Ok(Found {
                 segment: r.segment,
@@ -126,6 +228,18 @@ pub fn parse_search(body: &str) -> Result<Vec<Found>, String> {
             })
         })
         .collect()
+}
+
+fn escaped(what: &str, query: &str) -> Result<String, String> {
+    if !query
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'&')
+    {
+        return Err(format!(
+            "{what}: {query}: only letters, digits, - and & are supported"
+        ));
+    }
+    Ok(query.replace('&', "%26"))
 }
 
 pub fn listing(
@@ -222,22 +336,37 @@ impl Api {
         exchange: &str,
         segment: &str,
     ) -> Result<Vec<Found>, String> {
-        if !query
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'&')
-        {
-            return Err(format!(
-                "search: {query}: only letters, digits, - and & are supported"
-            ));
-        }
         let target = format!(
             "{SEARCH}?query={}&exchanges={exchange}&segments={segment}&records=30",
-            query.replace('&', "%26")
+            escaped("search", query)?
         );
         let body = self
             .get(&target)
             .await
             .map_err(|e| format!("search: {e}"))?;
         parse_search(&body)
+    }
+
+    pub async fn options(
+        &self,
+        underlying: &str,
+        exchange: &str,
+        expiry: &str,
+    ) -> Result<Vec<Contract>, String> {
+        if !expiry
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Err(format!("options: {expiry}: not an expiry"));
+        }
+        let target = format!(
+            "{SEARCH}?query={}&exchanges={exchange}&segments=FO&instrument_types=CE,PE&expiry={expiry}&atm_offset=0&records=30",
+            escaped("options", underlying)?
+        );
+        let body = self
+            .get(&target)
+            .await
+            .map_err(|e| format!("options: {e}"))?;
+        parse_options(&body)
     }
 }
