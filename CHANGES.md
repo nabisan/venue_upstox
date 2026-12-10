@@ -1,3 +1,11 @@
+## Unreleased
+
+## Release v0.1.1
+
+- Depend on async_http v0.1.2, async_ssl v0.1.1, async_unix v0.3.1 and
+  async_websocket v0.1.1. async_unix v0.3.1 bounds an idle wait by the time
+  left to the nearest alarm.
+
 ## Release v0.1.0
 
 - `Feed`: Market Data Feed V3 adapter in full mode; depth quotes become

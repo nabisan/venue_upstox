@@ -4,8 +4,8 @@ version = 4
 
 [[package]]
 name = "async_http"
-version = "0.1.1"
-source = "git+https://github.com/nabisan/async_http?tag=v0.1.1#38decb8f96fe0a0ea5130d14758d2d9383fa3ba6"
+version = "0.1.2"
+source = "git+https://github.com/nabisan/async_http?tag=v0.1.2#3b0275072f2a23d4c8e3faaaaddfb37a4b6af517"
 dependencies = [
  "async_ssl",
  "async_unix",
@@ -23,8 +23,8 @@ dependencies = [
 
 [[package]]
 name = "async_ssl"
-version = "0.1.0"
-source = "git+https://github.com/nabisan/async_ssl?tag=v0.1.0#c1e67f2f06e2c01825b0cf6015a024641dce9820"
+version = "0.1.1"
+source = "git+https://github.com/nabisan/async_ssl?tag=v0.1.1#d907008f15370267e6c4cb7702653a32518efa11"
 dependencies = [
  "async_kernel",
  "async_unix",
@@ -35,8 +35,8 @@ dependencies = [
 
 [[package]]
 name = "async_unix"
-version = "0.2.0"
-source = "git+https://github.com/nabisan/async_unix?tag=v0.2.0#81511bba410788e81db5a74084b7b10db5f0e222"
+version = "0.3.1"
+source = "git+https://github.com/nabisan/async_unix?tag=v0.3.1#59e476c04d94407e26d33f88d0c692ef8c928495"
 dependencies = [
  "async_kernel",
  "libc",
@@ -46,8 +46,8 @@ dependencies = [
 
 [[package]]
 name = "async_websocket"
-version = "0.1.0"
-source = "git+https://github.com/nabisan/async_websocket?tag=v0.1.0#ab68f9db001faaf2a4b98f68d97c5b4fcdf453cc"
+version = "0.1.1"
+source = "git+https://github.com/nabisan/async_websocket?tag=v0.1.1#4077b9d933fcdaea649de14777f4252468b5de7e"
 dependencies = [
  "async_ssl",
  "async_unix",
@@ -350,7 +350,7 @@ dependencies = [
 
 [[package]]
 name = "venue_upstox"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async_http",
  "async_ssl",
