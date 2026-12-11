@@ -1,5 +1,10 @@
 ## Unreleased
 
+## Release v0.1.2
+
+- Depend on venue v0.4.0. `CAPS.kinds` says `stop: false` and `trail: false`:
+  the adapter is a feed.
+
 ## Release v0.1.1
 
 - Depend on async_http v0.1.2, async_ssl v0.1.1, async_unix v0.3.1 and

@@ -1,6 +1,6 @@
 [package]
 name = "venue_upstox"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
@@ -15,7 +15,7 @@ fixed = { git = "https://github.com/nabisan/fixed", tag = "v0.3.0" }
 jsonaf = { git = "https://github.com/nabisan/jsonaf", tag = "v0.1.0" }
 protowire = { git = "https://github.com/nabisan/protowire", tag = "v0.1.0" }
 time_ns = { git = "https://github.com/nabisan/time_ns", tag = "v0.2.0" }
-venue = { git = "https://github.com/nabisan/venue", tag = "v0.3.1" }
+venue = { git = "https://github.com/nabisan/venue", tag = "v0.4.0" }
 
 [dev-dependencies]
 expect_test = { git = "https://github.com/nabisan/expect_test", tag = "v0.1.0" }

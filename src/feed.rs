@@ -19,6 +19,8 @@ pub const CAPS: Caps = Caps {
         market: false,
         ioc: false,
         fok: false,
+        stop: false,
+        trail: false,
     },
     flags: Flags {
         post_only: false,

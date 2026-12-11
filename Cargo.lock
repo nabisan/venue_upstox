@@ -338,8 +338,8 @@ checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
 [[package]]
 name = "venue"
-version = "0.3.1"
-source = "git+https://github.com/nabisan/venue?tag=v0.3.1#8f67c42f49cf7c5d1fab36c0660542cb967f3ab7"
+version = "0.4.0"
+source = "git+https://github.com/nabisan/venue?tag=v0.4.0#248a91e5bfc256114c5e8c5a36d340d91b3784e6"
 dependencies = [
  "async_kernel",
  "bin_prot",
@@ -350,7 +350,7 @@ dependencies = [
 
 [[package]]
 name = "venue_upstox"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "async_http",
  "async_ssl",
