@@ -1,7 +1,10 @@
 use expect_test::expect;
-use venue::VenueId;
+use venue::{InstrumentId, Right, Symbol, VenueId};
 use venue_upstox::Credentials;
-use venue_upstox::rest::{atm, failure, listing, parse_authorize, parse_options, parse_search};
+use venue_upstox::rest::{
+    atm, atm_id, atm_name, failure, listing, options_target, parse_authorize, parse_candles,
+    parse_options, parse_search,
+};
 
 pub fn credentials() {
     for text in [
@@ -207,4 +210,159 @@ pub fn options() {
     );
 }
 
-expect_test::main!(credentials, authorize, search, options, failures);
+pub fn lots() {
+    let found = parse_options(OPTIONS).expect("options");
+    for c in &found {
+        println!("{} lot {}", c.symbol, c.lot);
+    }
+    println!("{:?}", found[1].instrument(VenueId(3)));
+    let mut long = found[0].clone();
+    "RELIANCE INDUSTRIES 1300 CE 29 DEC 26".clone_into(&mut long.symbol);
+    println!("{:?}", long.instrument(VenueId(3)).err());
+    for body in [
+        OPTIONS.replace("\"lot_size\": 500,", "\"lot_size\": 0,"),
+        OPTIONS.replace("\"lot_size\": 500,", ""),
+    ] {
+        println!("{:?}", parse_options(&body).err());
+    }
+    expect!(
+        r#"
+        RELIANCE 1300 CE 29 DEC 26 lot 500.000000000
+        RELIANCE 1300 PE 29 DEC 26 lot 500.000000000
+        RELINFRA 262.5 CE 29 DEC 26 lot 1300.000000000
+        Ok(Instrument { id: InstrumentId { venue: VenueId(3), symbol: "RELIANCE 1300 PE 29 DEC 26" }, kind: Option { strike: Fixed<9>(1300.000000000), right: Put }, tick: Fixed<9>(0.050000000), lot: Fixed<9>(500.000000000), min_qty: Fixed<9>(500.000000000), value: Linear(Fixed<9>(1.000000000)), margin: Premium, base: "RELIANCE", quote: "INR", settle: "INR", expiry: None })
+        Some("RELIANCE INDUSTRIES 1300 CE 29 DEC 26: not a symbol")
+        Some("options: NSE_FO|71001: lot_size not positive")
+        Some("options: 9:61: data[0]: missing field \"lot_size\"")
+        "#
+    );
+}
+
+pub fn names() {
+    for (underlying, right) in [
+        ("RELIANCE", Right::Call),
+        ("M&M", Right::Put),
+        ("BAJAJ-AUTO", Right::Call),
+        ("", Right::Call),
+        ("TWO WORDS", Right::Call),
+        ("ABCDEFGHIJKLMNOPQRSTUVWXYZ", Right::Put),
+    ] {
+        let id = atm_id(VenueId(3), underlying, right);
+        let back = id.as_ref().and_then(atm_name);
+        println!(
+            "{underlying:?} {right:?}: {:?} back {back:?}",
+            id.map(|i| i.symbol)
+        );
+    }
+    for symbol in [
+        "RELIANCE",
+        "RELIANCE 1300 CE 29 DEC 26",
+        "RELIANCE ATM",
+        "RELIANCE ATM FUT",
+        " ATM CE",
+        "RELIANCE ATM CE X",
+    ] {
+        let id = InstrumentId {
+            venue: VenueId(3),
+            symbol: Symbol::new(symbol).expect("symbol"),
+        };
+        println!("{symbol:?}: {:?}", atm_name(&id));
+    }
+    for (underlying, expiry) in [
+        ("M&M", "current_month"),
+        ("RELIANCE", "2026-12-29"),
+        ("A B", "current_month"),
+        ("RELIANCE", "next month"),
+    ] {
+        println!("{:?}", options_target(underlying, "NSE", expiry));
+    }
+    expect!(
+        r#"
+        "RELIANCE" Call: Some("RELIANCE ATM CE") back Some(("RELIANCE", Call))
+        "M&M" Put: Some("M&M ATM PE") back Some(("M&M", Put))
+        "BAJAJ-AUTO" Call: Some("BAJAJ-AUTO ATM CE") back Some(("BAJAJ-AUTO", Call))
+        "" Call: None back None
+        "TWO WORDS" Call: None back None
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZ" Put: None back None
+        "RELIANCE": None
+        "RELIANCE 1300 CE 29 DEC 26": None
+        "RELIANCE ATM": None
+        "RELIANCE ATM FUT": None
+        " ATM CE": None
+        "RELIANCE ATM CE X": None
+        Ok("/v2/instruments/search?query=M%26M&exchanges=NSE&segments=FO&instrument_types=CE,PE&expiry=current_month&atm_offset=0&records=30")
+        Ok("/v2/instruments/search?query=RELIANCE&exchanges=NSE&segments=FO&instrument_types=CE,PE&expiry=2026-12-29&atm_offset=0&records=30")
+        Err("options: A B: only letters, digits, - and & are supported")
+        Err("options: next month: not an expiry")
+        "#
+    );
+}
+
+const CANDLES: &str = r#"{"status":"success","data":{"candles":[
+  ["2026-12-16T09:30:00+05:30",1301.5,1304,1300.05,1303.2,182340,0],
+  ["2026-12-16T09:15:00+05:30",1298,1302.75,1296.4,1301.5,412118,0],
+  ["2026-12-15T15:15:00+05:30",1295.1,1299,1294.85,1298.3,655021,0]]}}"#;
+
+pub fn candles() {
+    for c in parse_candles(CANDLES).expect("candles") {
+        println!(
+            "{} open {} high {} low {} close {} volume {}",
+            c.start, c.open, c.high, c.low, c.close, c.volume
+        );
+    }
+    println!(
+        "{:?}",
+        parse_candles(r#"{"status":"success","data":{"candles":[]}}"#)
+    );
+    for body in [
+        CANDLES.replace("\"success\"", "\"error\""),
+        r#"{"data":{"candles":[]}}"#.to_owned(),
+        r#"{"status":"success","data":{}}"#.to_owned(),
+        r#"{"status":"success","data":{"candles":[7]}}"#.to_owned(),
+        r#"{"status":"success","data":{"candles":[["2026-12-16T09:30:00+05:30",1,2]]}}"#.to_owned(),
+        CANDLES.replace("09:30:00+05:30", "09:30:00+00:00"),
+        CANDLES.replace("2026-12-16T09:30", "2026-13-16T09:30"),
+        CANDLES.replace("2026-12-16T09:30", "2026-12-16 09:30"),
+        CANDLES.replace("1300.05", "0"),
+        CANDLES.replace("1300.05", "1302"),
+        CANDLES.replace("1304,", "1303,"),
+        CANDLES.replace("182340", "1.5"),
+        CANDLES.replace("1303.2", "\"1303.2\""),
+        "<html>".to_owned(),
+    ] {
+        println!("{:?}", parse_candles(&body).err());
+    }
+    expect!(
+        r#"
+        2026-12-15T09:45:00.000000000Z open 1295.100000000 high 1299.000000000 low 1294.850000000 close 1298.300000000 volume 655021
+        2026-12-16T03:45:00.000000000Z open 1298.000000000 high 1302.750000000 low 1296.400000000 close 1301.500000000 volume 412118
+        2026-12-16T04:00:00.000000000Z open 1301.500000000 high 1304.000000000 low 1300.050000000 close 1303.200000000 volume 182340
+        Ok([])
+        Some("candles: status error")
+        Some("candles: no status")
+        Some("candles: no data.candles")
+        Some("candles: row 0: not an array")
+        Some("candles: row 0: timestamp or volume missing")
+        Some("candles: row 0: timestamp 2026-12-16T09:30:00+00:00")
+        Some("candles: row 0: timestamp 2026-13-16T09:30:00+05:30")
+        Some("candles: row 0: timestamp 2026-12-16 09:30:00+05:30")
+        Some("candles: row 0: price not a positive number")
+        Some("candles: row 0: high and low do not hold the rest")
+        Some("candles: row 0: high and low do not hold the rest")
+        Some("candles: row 0: volume 1.5")
+        Some("candles: row 0: price not a positive number")
+        Some("candles: 1:1: unexpected '<'")
+        "#
+    );
+}
+
+expect_test::main!(
+    credentials,
+    authorize,
+    search,
+    options,
+    failures,
+    lots,
+    names,
+    candles
+);

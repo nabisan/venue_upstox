@@ -1,11 +1,12 @@
 use expect_test::expect;
 use protowire::Writer;
-use time_ns::Time;
+use time_ns::{Span, Time};
 use venue::{
-    Adapter, Chan, ClientOrderId, Command, Event, Frame, InstrumentId, Link, MarketEvent, Order,
-    OrderKind, Out, Px, Qty, Side, Symbol, Tif, VenueId,
+    Adapter, Chan, ClientOrderId, Command, Event, Frame, InstrumentId, InstrumentKind, Link,
+    MarketEvent, Order, OrderKind, Out, Px, Qty, Reply, Right, Side, Stream, SubKey, Symbol, Tif,
+    VenueId,
 };
-use venue_upstox::{FEED, Feed, Listing, MAX_KEYS};
+use venue_upstox::{FEED, Feed, Listing, Lookup, MAX_KEYS, atm_id};
 
 const HDFCBANK: &str = "NSE_EQ|INE040A01034";
 const SBIN: &str = "NSE_EQ|INE062A01020";
@@ -113,8 +114,24 @@ fn show(out: &mut Out) {
             Frame::Binary(b) => println!("send {chan} binary {}", String::from_utf8_lossy(b)),
         }
     }
+    for r in &out.requests {
+        println!("request {} {:?} {}", r.id, r.method, r.target);
+    }
     for e in &out.events {
         match e {
+            Event::Instrument(i) => {
+                let InstrumentKind::Option { strike, right } = i.kind else {
+                    println!("{i:?}");
+                    continue;
+                };
+                println!(
+                    "instrument {} {right:?} strike {strike} lot {} min {} tick {} of {} in {}",
+                    i.id.symbol, i.lot, i.min_qty, i.tick, i.base, i.quote
+                );
+            }
+            Event::Market(MarketEvent::Gap { key, ts }) => {
+                println!("gap {} recv {}", key.instrument.symbol, ts.recv);
+            }
             Event::Market(MarketEvent::Book {
                 instrument,
                 seq,
@@ -767,6 +784,461 @@ pub fn trade_faults() {
     );
 }
 
+const OPTIONS: &str = r#"{"status":"success","data":[
+  {"segment":"NSE_FO","instrument_key":"NSE_FO|71001","trading_symbol":"RELIANCE 1300 CE 29 DEC 26",
+   "tick_size":5.0,"lot_size":500,"instrument_type":"CE","underlying_symbol":"RELIANCE",
+   "strike_price":1300.0,"expiry":"2026-12-29"},
+  {"segment":"NSE_FO","instrument_key":"NSE_FO|71002","trading_symbol":"RELIANCE 1300 PE 29 DEC 26",
+   "tick_size":5.0,"lot_size":500,"instrument_type":"PE","underlying_symbol":"RELIANCE",
+   "strike_price":1300.0,"expiry":"2026-12-29"},
+  {"segment":"NSE_FO","instrument_key":"NSE_FO|72001","trading_symbol":"RELINFRA 262.5 CE 29 DEC 26",
+   "tick_size":5,"lot_size":1300,"instrument_type":"CE","underlying_symbol":"RELINFRA",
+   "strike_price":262.5,"expiry":"2026-12-29"}]}"#;
+const CALL: &str = "NSE_FO|71001";
+
+fn asking() -> Feed {
+    Feed::with(&[listing("HDFCBANK", HDFCBANK, "0.05")], lookup()).expect("feed")
+}
+
+fn key(instrument: InstrumentId) -> SubKey {
+    SubKey {
+        instrument,
+        stream: Stream::Trades,
+    }
+}
+
+fn name(underlying: &str, right: Right) -> SubKey {
+    key(atm_id(VenueId(3), underlying, right).expect("name"))
+}
+
+fn ask(f: &mut Feed, out: &mut Out, what: &str, key: SubKey) {
+    f.command(at(2), Command::Subscribe(key), out);
+    println!("{what}:");
+    show(out);
+}
+
+fn answer(f: &mut Feed, out: &mut Out, what: &str, id: u64, reply: Reply<'_>) {
+    f.reply(at(3), id, reply, out);
+    println!("{what}:");
+    show(out);
+}
+
+fn ok(body: &str) -> Reply<'_> {
+    Reply::Response {
+        status: 200,
+        body: body.as_bytes(),
+    }
+}
+
+pub fn ask_option() {
+    let mut f = asking();
+    let mut out = Out::default();
+    up(&mut f, &mut out);
+    ask(
+        &mut f,
+        &mut out,
+        "ask the call",
+        name("RELIANCE", Right::Call),
+    );
+    ask(
+        &mut f,
+        &mut out,
+        "ask it again",
+        name("RELIANCE", Right::Call),
+    );
+    tick(
+        &mut f,
+        &mut out,
+        "a stock meanwhile",
+        &[(HDFCBANK, &|w| market(w, &ONE))],
+    );
+    answer(&mut f, &mut out, "answer", 1, ok(OPTIONS));
+    println!("listings {}", f.listings().len());
+    let first = |w: &mut Writer| traded(w, Some((41.5, T0, 500)), Some(&[(500, 41.4, 500, 41.6)]));
+    tick(&mut f, &mut out, "its first message", &[(CALL, &first)]);
+    let moved = [(500, 41.5, 500, 41.7)];
+    let next = |w: &mut Writer| traded(w, Some((41.6, T0 + 100, 1000)), Some(&moved));
+    tick(&mut f, &mut out, "its next", &[(CALL, &next)]);
+    ask(
+        &mut f,
+        &mut out,
+        "ask the put",
+        name("RELIANCE", Right::Put),
+    );
+    answer(&mut f, &mut out, "answer", 2, ok(OPTIONS));
+    ask(
+        &mut f,
+        &mut out,
+        "ask the call by name again",
+        name("RELIANCE", Right::Call),
+    );
+    answer(&mut f, &mut out, "answer", 3, ok(OPTIONS));
+    println!("listings {}", f.listings().len());
+    answer(
+        &mut f,
+        &mut out,
+        "an answer nobody asked for",
+        9,
+        ok(OPTIONS),
+    );
+    expect!(
+        r#"
+        ask the call:
+        request 1 Get /v2/instruments/search?query=RELIANCE&exchanges=NSE&segments=FO&instrument_types=CE,PE&expiry=current_month&atm_offset=0&records=30
+        ask it again:
+        a stock meanwhile:
+        book HDFCBANK seq 1 snapshot true venue 2027-01-15T08:00:00.250000000Z
+          bid 1000.000000000 x 1.000000000
+          ask 1000.050000000 x 2.000000000
+        answer:
+        send chan 0 binary {"guid":"sub-2","method":"sub","data":{"mode":"full","instrumentKeys":["NSE_FO|71001"]}}
+        instrument RELIANCE 1300 CE 29 DEC 26 Call strike 1300.000000000 lot 500.000000000 min 500.000000000 tick 0.050000000 of RELIANCE in INR
+        listings 2
+        its first message:
+        book RELIANCE 1300 CE 29 DEC 26 seq 1 snapshot true venue 2027-01-15T08:00:00.250000000Z
+          bid 41.400000000 x 500.000000000
+          ask 41.600000000 x 500.000000000
+        its next:
+        trade RELIANCE 1300 CE 29 DEC 26 id 1799999999950 41.600000000 x 1000.000000000 aggressor None venue 2027-01-15T07:59:59.950000000Z recv 2027-01-15T08:00:01.000000000Z
+        book RELIANCE 1300 CE 29 DEC 26 seq 2 snapshot true venue 2027-01-15T08:00:00.250000000Z
+          bid 41.500000000 x 500.000000000
+          ask 41.700000000 x 500.000000000
+        ask the put:
+        request 2 Get /v2/instruments/search?query=RELIANCE&exchanges=NSE&segments=FO&instrument_types=CE,PE&expiry=current_month&atm_offset=0&records=30
+        answer:
+        send chan 0 binary {"guid":"sub-3","method":"sub","data":{"mode":"full","instrumentKeys":["NSE_FO|71002"]}}
+        instrument RELIANCE 1300 PE 29 DEC 26 Put strike 1300.000000000 lot 500.000000000 min 500.000000000 tick 0.050000000 of RELIANCE in INR
+        ask the call by name again:
+        request 3 Get /v2/instruments/search?query=RELIANCE&exchanges=NSE&segments=FO&instrument_types=CE,PE&expiry=current_month&atm_offset=0&records=30
+        answer:
+        instrument RELIANCE 1300 CE 29 DEC 26 Call strike 1300.000000000 lot 500.000000000 min 500.000000000 tick 0.050000000 of RELIANCE in INR
+        listings 3
+        an answer nobody asked for:
+        "#
+    );
+}
+
+fn lookup() -> Lookup {
+    Lookup {
+        exchange: "NSE".to_owned(),
+        segment: "NSE_FO".to_owned(),
+        expiry: "current_month".to_owned(),
+    }
+}
+
+pub fn ask_fails() {
+    let mut out = Out::default();
+    let mut plain = feed();
+    up(&mut plain, &mut out);
+    let call = name("RELIANCE", Right::Call);
+    ask(&mut plain, &mut out, "no lookup set", call);
+    let mut f = asking();
+    up(&mut f, &mut out);
+    ask(
+        &mut f,
+        &mut out,
+        "not listed, not a name",
+        key(id("RELIANCE")),
+    );
+    ask(&mut f, &mut out, "not a right", key(id("RELIANCE ATM FUT")));
+    let (lost, late) = (Reply::Lost { sent: true }, Reply::Timeout);
+    let (status, body) = (500, &b"{}"[..]);
+    let replies = [
+        ("status 500", Reply::Response { status, body }),
+        ("lost", lost),
+        ("timeout", late),
+    ];
+    for (i, (what, reply)) in (1..).zip(replies) {
+        f.command(at(2), Command::Subscribe(call), &mut out);
+        out.clear();
+        answer(&mut f, &mut out, what, i, reply);
+    }
+    println!("listings {}", f.listings().len());
+    let full = vec![listing("X", "NSE_EQ|X", "0.05"); MAX_KEYS];
+    let mut full = Feed::with(&full, lookup()).expect("feed");
+    ask(&mut full, &mut out, "no room", call);
+    answer(&mut full, &mut out, "answer", 1, ok(OPTIONS));
+    let expiry = "next month".to_owned();
+    let bad = Lookup { expiry, ..lookup() };
+    println!("{:?}", Feed::with(&[], bad).err());
+    expect!(
+        r#"
+        no lookup set:
+        gap RELIANCE ATM CE recv 2027-01-15T08:00:02.000000000Z
+        not listed, not a name:
+        gap RELIANCE recv 2027-01-15T08:00:02.000000000Z
+        not a right:
+        gap RELIANCE ATM FUT recv 2027-01-15T08:00:02.000000000Z
+        status 500:
+        gap RELIANCE ATM CE recv 2027-01-15T08:00:03.000000000Z
+        lost:
+        gap RELIANCE ATM CE recv 2027-01-15T08:00:03.000000000Z
+        timeout:
+        gap RELIANCE ATM CE recv 2027-01-15T08:00:03.000000000Z
+        listings 1
+        no room:
+        request 1 Get /v2/instruments/search?query=RELIANCE&exchanges=NSE&segments=FO&instrument_types=CE,PE&expiry=current_month&atm_offset=0&records=30
+        answer:
+        gap RELIANCE ATM CE recv 2027-01-15T08:00:03.000000000Z
+        Some("options: next month: not an expiry")
+        "#
+    );
+}
+
+pub fn ask_answered_wrong() {
+    let mut out = Out::default();
+    let mut f = asking();
+    up(&mut f, &mut out);
+    let symbol = "RELIANCE 1300 CE 29 DEC 26";
+    let bodies = [
+        ("not json", "RELIANCE", "<html>".to_owned()),
+        ("no put listed", "RELINFRA", OPTIONS.to_owned()),
+        ("another stock answered", "SBIN", OPTIONS.to_owned()),
+        (
+            "symbol too long",
+            "RELIANCE",
+            OPTIONS.replace(symbol, "RELIANCE INDUSTRIES 1300 CE 29 DEC 26"),
+        ),
+        (
+            "symbol listed under another key",
+            "RELIANCE",
+            OPTIONS.replace(symbol, "HDFCBANK"),
+        ),
+        (
+            "key listed as another instrument",
+            "RELIANCE",
+            OPTIONS.replace(CALL, HDFCBANK),
+        ),
+    ];
+    for (i, (what, underlying, body)) in (1..).zip(&bodies) {
+        ask(&mut f, &mut out, what, name(underlying, Right::Call));
+        answer(&mut f, &mut out, "answer", i, ok(body));
+    }
+    ask(&mut f, &mut out, "not utf-8", name("RELIANCE", Right::Call));
+    let (status, body) = (200, &[0xff][..]);
+    answer(
+        &mut f,
+        &mut out,
+        "answer",
+        7,
+        Reply::Response { status, body },
+    );
+    println!("listings {}", f.listings().len());
+    expect!(
+        r"
+        not json:
+        request 1 Get /v2/instruments/search?query=RELIANCE&exchanges=NSE&segments=FO&instrument_types=CE,PE&expiry=current_month&atm_offset=0&records=30
+        answer:
+        gap RELIANCE ATM CE recv 2027-01-15T08:00:03.000000000Z
+        no put listed:
+        request 2 Get /v2/instruments/search?query=RELINFRA&exchanges=NSE&segments=FO&instrument_types=CE,PE&expiry=current_month&atm_offset=0&records=30
+        answer:
+        gap RELINFRA ATM CE recv 2027-01-15T08:00:03.000000000Z
+        another stock answered:
+        request 3 Get /v2/instruments/search?query=SBIN&exchanges=NSE&segments=FO&instrument_types=CE,PE&expiry=current_month&atm_offset=0&records=30
+        answer:
+        gap SBIN ATM CE recv 2027-01-15T08:00:03.000000000Z
+        symbol too long:
+        request 4 Get /v2/instruments/search?query=RELIANCE&exchanges=NSE&segments=FO&instrument_types=CE,PE&expiry=current_month&atm_offset=0&records=30
+        answer:
+        gap RELIANCE ATM CE recv 2027-01-15T08:00:03.000000000Z
+        symbol listed under another key:
+        request 5 Get /v2/instruments/search?query=RELIANCE&exchanges=NSE&segments=FO&instrument_types=CE,PE&expiry=current_month&atm_offset=0&records=30
+        answer:
+        gap RELIANCE ATM CE recv 2027-01-15T08:00:03.000000000Z
+        key listed as another instrument:
+        request 6 Get /v2/instruments/search?query=RELIANCE&exchanges=NSE&segments=FO&instrument_types=CE,PE&expiry=current_month&atm_offset=0&records=30
+        answer:
+        gap RELIANCE ATM CE recv 2027-01-15T08:00:03.000000000Z
+        not utf-8:
+        request 7 Get /v2/instruments/search?query=RELIANCE&exchanges=NSE&segments=FO&instrument_types=CE,PE&expiry=current_month&atm_offset=0&records=30
+        answer:
+        gap RELIANCE ATM CE recv 2027-01-15T08:00:03.000000000Z
+        listings 1
+        "
+    );
+}
+
+fn stop(f: &mut Feed, out: &mut Out, what: &str, sym: &str) {
+    f.command(at(2), Command::Unsubscribe(key(id(sym))), out);
+    println!("{what}:");
+    show(out);
+}
+
+fn link(f: &mut Feed, out: &mut Out, what: &str, s: i64) {
+    f.link(at(s), FEED, &Link::Up, out);
+    println!("{what}:");
+    show(out);
+}
+
+pub fn unsubscribe() {
+    let mut f = feed();
+    let mut out = Out::default();
+    up(&mut f, &mut out);
+    let last = |ltt: i64| move |w: &mut Writer| traded(w, Some((1000.0, ltt, 5)), Some(&ONE));
+    let both = |ltt: i64| [(HDFCBANK, last(ltt)), (SBIN, last(ltt))];
+    let (first, second) = (both(T0), both(T0 + 100));
+    tick(
+        &mut f,
+        &mut out,
+        "baseline",
+        &[(first[0].0, &first[0].1), (first[1].0, &first[1].1)],
+    );
+    stop(&mut f, &mut out, "unsubscribe", "HDFCBANK");
+    stop(&mut f, &mut out, "again", "HDFCBANK");
+    stop(&mut f, &mut out, "not listed", "RELIANCE");
+    tick(
+        &mut f,
+        &mut out,
+        "a late message for it, and another stock",
+        &[(second[0].0, &second[0].1), (second[1].0, &second[1].1)],
+    );
+    ask(
+        &mut f,
+        &mut out,
+        "subscribe one already on",
+        key(id("SBIN")),
+    );
+    ask(&mut f, &mut out, "subscribe again", key(id("HDFCBANK")));
+    let (third, fourth) = (last(T0 + 200), last(T0 + 300));
+    tick(
+        &mut f,
+        &mut out,
+        "its first message is a baseline again",
+        &[(HDFCBANK, &third)],
+    );
+    tick(&mut f, &mut out, "then a trade", &[(HDFCBANK, &fourth)]);
+    expect!(
+        r#"
+        baseline:
+        book HDFCBANK seq 1 snapshot true venue 2027-01-15T08:00:00.250000000Z
+          bid 1000.000000000 x 1.000000000
+          ask 1000.050000000 x 2.000000000
+        book SBIN seq 1 snapshot true venue 2027-01-15T08:00:00.250000000Z
+          bid 1000.000000000 x 1.000000000
+          ask 1000.050000000 x 2.000000000
+        unsubscribe:
+        send chan 0 binary {"guid":"unsub-2","method":"unsub","data":{"instrumentKeys":["NSE_EQ|INE040A01034"]}}
+        again:
+        not listed:
+        a late message for it, and another stock:
+        trade SBIN id 1799999999950 1000.000000000 x 5.000000000 aggressor None venue 2027-01-15T07:59:59.950000000Z recv 2027-01-15T08:00:01.000000000Z
+        book SBIN seq 2 snapshot true venue 2027-01-15T08:00:00.250000000Z
+          bid 1000.000000000 x 1.000000000
+          ask 1000.050000000 x 2.000000000
+        subscribe one already on:
+        subscribe again:
+        send chan 0 binary {"guid":"sub-3","method":"sub","data":{"mode":"full","instrumentKeys":["NSE_EQ|INE040A01034"]}}
+        its first message is a baseline again:
+        book HDFCBANK seq 2 snapshot true venue 2027-01-15T08:00:00.250000000Z
+          bid 1000.000000000 x 1.000000000
+          ask 1000.050000000 x 2.000000000
+        then a trade:
+        trade HDFCBANK id 1800000000150 1000.000000000 x 5.000000000 aggressor None venue 2027-01-15T08:00:00.150000000Z recv 2027-01-15T08:00:01.000000000Z
+        book HDFCBANK seq 3 snapshot true venue 2027-01-15T08:00:00.250000000Z
+          bid 1000.000000000 x 1.000000000
+          ask 1000.050000000 x 2.000000000
+        "#
+    );
+}
+
+pub fn relink() {
+    let mut f = feed();
+    let mut out = Out::default();
+    up(&mut f, &mut out);
+    stop(&mut f, &mut out, "unsubscribe", "SBIN");
+    link(&mut f, &mut out, "link up again", 4);
+    let why = "closed".to_owned();
+    f.link(at(5), FEED, &Link::Down { why }, &mut out);
+    out.clear();
+    stop(&mut f, &mut out, "unsubscribe while down", "HDFCBANK");
+    ask(&mut f, &mut out, "subscribe while down", key(id("SBIN")));
+    link(&mut f, &mut out, "link up", 6);
+    stop(&mut f, &mut out, "unsubscribe the last", "SBIN");
+    link(&mut f, &mut out, "link up with nothing on", 7);
+    let mut f = asking();
+    let call = name("RELIANCE", Right::Call);
+    ask(&mut f, &mut out, "ask before the link is up", call);
+    answer(&mut f, &mut out, "answer", 1, ok(OPTIONS));
+    link(&mut f, &mut out, "link up", 8);
+    expect!(
+        r#"
+        unsubscribe:
+        send chan 0 binary {"guid":"unsub-2","method":"unsub","data":{"instrumentKeys":["NSE_EQ|INE062A01020"]}}
+        link up again:
+        send chan 0 binary {"guid":"sub-3","method":"sub","data":{"mode":"full","instrumentKeys":["NSE_EQ|INE040A01034"]}}
+        Session(Up { ts: Ts { venue: None, recv: Time(1800000004000000000) } })
+        Session(Ready { ts: Ts { venue: None, recv: Time(1800000004000000000) } })
+        unsubscribe while down:
+        subscribe while down:
+        link up:
+        send chan 0 binary {"guid":"sub-4","method":"sub","data":{"mode":"full","instrumentKeys":["NSE_EQ|INE062A01020"]}}
+        Session(Up { ts: Ts { venue: None, recv: Time(1800000006000000000) } })
+        Session(Ready { ts: Ts { venue: None, recv: Time(1800000006000000000) } })
+        unsubscribe the last:
+        send chan 0 binary {"guid":"unsub-5","method":"unsub","data":{"instrumentKeys":["NSE_EQ|INE062A01020"]}}
+        link up with nothing on:
+        Session(Up { ts: Ts { venue: None, recv: Time(1800000007000000000) } })
+        Session(Ready { ts: Ts { venue: None, recv: Time(1800000007000000000) } })
+        ask before the link is up:
+        request 1 Get /v2/instruments/search?query=RELIANCE&exchanges=NSE&segments=FO&instrument_types=CE,PE&expiry=current_month&atm_offset=0&records=30
+        answer:
+        instrument RELIANCE 1300 CE 29 DEC 26 Call strike 1300.000000000 lot 500.000000000 min 500.000000000 tick 0.050000000 of RELIANCE in INR
+        link up:
+        send chan 0 binary {"guid":"sub-1","method":"sub","data":{"mode":"full","instrumentKeys":["NSE_EQ|INE040A01034","NSE_FO|71001"]}}
+        Session(Up { ts: Ts { venue: None, recv: Time(1800000008000000000) } })
+        Session(Ready { ts: Ts { venue: None, recv: Time(1800000008000000000) } })
+        "#
+    );
+}
+
+fn due(f: &mut Feed, out: &mut Out, what: &str, s: i64) {
+    f.tick(at(s), out);
+    println!("{what}: deadline {:?}", f.deadline());
+    show(out);
+}
+
+pub fn quiet() {
+    let mut out = Out::default();
+    let mut f = feed();
+    up(&mut f, &mut out);
+    println!("no limit: deadline {:?}", f.deadline());
+    let mut f = feed().quiet(Span::seconds(30));
+    println!("before the link: deadline {:?}", f.deadline());
+    up(&mut f, &mut out);
+    due(&mut f, &mut out, "29 s after the link", 29);
+    let msg = response(1, &[(HDFCBANK, &|w| market(w, &ONE))]);
+    f.frame(at(29), FEED, Frame::Binary(&msg), &mut out);
+    out.clear();
+    due(&mut f, &mut out, "1 s after a frame", 30);
+    due(&mut f, &mut out, "30 s after the frame", 59);
+    due(&mut f, &mut out, "again before the link is down", 60);
+    let why = "heartbeat".to_owned();
+    f.link(at(60), FEED, &Link::Down { why }, &mut out);
+    out.clear();
+    due(&mut f, &mut out, "down", 120);
+    link(&mut f, &mut out, "link up", 125);
+    due(&mut f, &mut out, "30 s after the new link", 155);
+    expect!(
+        r#"
+        no limit: deadline None
+        before the link: deadline None
+        29 s after the link: deadline Some(Time(1800000030000000000))
+        1 s after a frame: deadline Some(Time(1800000059000000000))
+        30 s after the frame: deadline None
+        close Chan(Chan(0), Heartbeat)
+        again before the link is down: deadline None
+        down: deadline None
+        link up:
+        send chan 0 binary {"guid":"sub-2","method":"sub","data":{"mode":"full","instrumentKeys":["NSE_EQ|INE040A01034","NSE_EQ|INE062A01020"]}}
+        Session(Up { ts: Ts { venue: None, recv: Time(1800000125000000000) } })
+        Session(Ready { ts: Ts { venue: None, recv: Time(1800000125000000000) } })
+        30 s after the new link: deadline None
+        close Chan(Chan(0), Heartbeat)
+        "#
+    );
+}
+
 expect_test::main!(
     subscribe,
     full_feed,
@@ -779,4 +1251,10 @@ expect_test::main!(
     trades_by_listing,
     trades_after_up,
     trade_faults,
+    ask_option,
+    ask_fails,
+    ask_answered_wrong,
+    unsubscribe,
+    relink,
+    quiet,
 );

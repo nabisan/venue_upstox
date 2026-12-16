@@ -1,12 +1,18 @@
 use std::fmt;
 use std::net::{SocketAddr, ToSocketAddrs};
+use std::rc::Rc;
 
 use async_http::{ClientConfig, Header, Method, Request, Response, Url, connect_any};
 use async_ssl::Roots;
 use async_unix::Handle;
 use fixed::{Fixed, Rounding};
-use jsonaf::OfJson;
-use venue::{InstrumentId, Px, Right, Symbol, VenueId};
+use jsonaf::{Json, OfJson};
+use time_ns::Time;
+use venue::shell::Fetch;
+use venue::{
+    Amount, Answer, Instrument, InstrumentId, InstrumentKind, Margin, Px, Qty, Right, Symbol,
+    Value, VenueId,
+};
 
 use crate::credentials::Credentials;
 use crate::feed::Listing;
@@ -14,6 +20,10 @@ use crate::feed::Listing;
 pub const HOST: &str = "api.upstox.com";
 const AUTHORIZE: &str = "/v3/feed/market-data-feed/authorize";
 const SEARCH: &str = "/v2/instruments/search";
+const CANDLES: &str = "/v3/historical-candle";
+const CURRENCY: &str = "INR";
+const NAME: &str = "ATM";
+const IST: i64 = 19_800;
 const PAISE: i64 = 100;
 
 #[derive(OfJson)]
@@ -49,6 +59,7 @@ struct OptionRow {
     underlying_symbol: String,
     strike_price: Px,
     expiry: String,
+    lot_size: Qty,
 }
 
 #[derive(OfJson)]
@@ -98,9 +109,44 @@ pub struct Contract {
     pub right: Right,
     pub strike: Px,
     pub expiry: String,
+    pub lot: Qty,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Candle {
+    pub start: Time,
+    pub open: Px,
+    pub high: Px,
+    pub low: Px,
+    pub close: Px,
+    pub volume: i64,
 }
 
 impl Contract {
+    pub fn instrument(&self, venue: VenueId) -> Result<Instrument, String> {
+        let symbol = |s: &str| Symbol::new(s).ok_or_else(|| format!("{s}: not a symbol"));
+        let currency = symbol(CURRENCY)?;
+        Ok(Instrument {
+            id: InstrumentId {
+                venue,
+                symbol: symbol(&self.symbol)?,
+            },
+            kind: InstrumentKind::Option {
+                strike: self.strike,
+                right: self.right,
+            },
+            tick: self.tick,
+            lot: self.lot,
+            min_qty: self.lot,
+            value: Value::Linear(Amount::lit("1")),
+            margin: Margin::Premium,
+            base: symbol(&self.underlying)?,
+            quote: currency,
+            settle: currency,
+            expiry: None,
+        })
+    }
+
     pub fn listing(&self, venue: VenueId) -> Result<Listing, String> {
         Ok(Listing {
             id: InstrumentId {
@@ -170,6 +216,9 @@ pub fn parse_options(body: &str) -> Result<Vec<Contract>, String> {
             if !r.strike_price.is_positive() {
                 return Err(format!("options: {key}: strike_price not positive"));
             }
+            if !r.lot_size.is_positive() {
+                return Err(format!("options: {key}: lot_size not positive"));
+            }
             Ok(Contract {
                 segment: r.segment,
                 key,
@@ -179,6 +228,7 @@ pub fn parse_options(body: &str) -> Result<Vec<Contract>, String> {
                 right,
                 strike: r.strike_price,
                 expiry: r.expiry,
+                lot: r.lot_size,
             })
         })
         .collect()
@@ -208,6 +258,155 @@ pub fn atm<'a>(
         ));
     }
     Ok((call, put))
+}
+
+pub fn atm_id(venue: VenueId, underlying: &str, right: Right) -> Option<InstrumentId> {
+    let suffix = match right {
+        Right::Call => "CE",
+        Right::Put => "PE",
+    };
+    let plain = !underlying.is_empty() && !underlying.contains(char::is_whitespace);
+    let symbol = Symbol::new(&format!("{underlying} {NAME} {suffix}")).filter(|_| plain)?;
+    Some(InstrumentId { venue, symbol })
+}
+
+pub fn atm_name(id: &InstrumentId) -> Option<(&str, Right)> {
+    let mut words = id.symbol.as_str().split(' ');
+    let (underlying, name, suffix) = (words.next()?, words.next()?, words.next()?);
+    let right = match suffix {
+        "CE" => Right::Call,
+        "PE" => Right::Put,
+        _ => return None,
+    };
+    (name == NAME && !underlying.is_empty() && words.next().is_none())
+        .then_some((underlying, right))
+}
+
+pub fn options_target(underlying: &str, exchange: &str, expiry: &str) -> Result<String, String> {
+    if !expiry
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(format!("options: {expiry}: not an expiry"));
+    }
+    Ok(format!(
+        "{SEARCH}?query={}&exchanges={exchange}&segments=FO&instrument_types=CE,PE&expiry={expiry}&atm_offset=0&records=30",
+        escaped("options", underlying)?
+    ))
+}
+
+fn digits(s: &str, at: usize, n: usize) -> Option<i64> {
+    let part = s.get(at..at + n)?;
+    part.bytes()
+        .all(|b| b.is_ascii_digit())
+        .then(|| part.parse().ok())?
+}
+
+fn days(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let within = year.rem_euclid(400);
+    let ordinal = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    era * 146_097 + within * 365 + within / 4 - within / 100 + ordinal - 719_468
+}
+
+fn ist(stamp: &str) -> Option<Time> {
+    let marks = [
+        (4, "-"),
+        (7, "-"),
+        (10, "T"),
+        (13, ":"),
+        (16, ":"),
+        (19, "+05:30"),
+    ];
+    let shape = stamp.len() == 25
+        && marks
+            .iter()
+            .all(|&(at, m)| stamp.get(at..at + m.len()) == Some(m));
+    if !shape {
+        return None;
+    }
+    let (year, month, day) = (
+        digits(stamp, 0, 4)?,
+        digits(stamp, 5, 2)?,
+        digits(stamp, 8, 2)?,
+    );
+    let (hour, minute, second) = (
+        digits(stamp, 11, 2)?,
+        digits(stamp, 14, 2)?,
+        digits(stamp, 17, 2)?,
+    );
+    let clock = hour <= 23 && minute <= 59 && second <= 59;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || !clock {
+        return None;
+    }
+    let secs = days(year, month, day) * 86_400 + hour * 3600 + minute * 60 + second - IST;
+    secs.checked_mul(1_000_000_000).map(Time::from_unix_ns)
+}
+
+fn field<'a>(j: &'a Json, name: &str) -> Option<&'a Json> {
+    match j {
+        Json::Object(fields) => fields.iter().find(|(k, _)| k == name).map(|(_, v)| v),
+        _ => None,
+    }
+}
+
+fn price(j: Option<&Json>) -> Option<Px> {
+    match j {
+        Some(Json::Number(n)) => Px::parse(n).ok().filter(|p| p.is_positive()),
+        _ => None,
+    }
+}
+
+fn candle(row: &Json) -> Result<Candle, String> {
+    let Json::Array(c) = row else {
+        return Err("not an array".into());
+    };
+    let (Some(Json::String(stamp)), Some(Json::Number(volume))) = (c.first(), c.get(5)) else {
+        return Err("timestamp or volume missing".into());
+    };
+    let start = ist(stamp).ok_or_else(|| format!("timestamp {stamp}"))?;
+    let prices = [
+        price(c.get(1)),
+        price(c.get(2)),
+        price(c.get(3)),
+        price(c.get(4)),
+    ];
+    let [Some(open), Some(high), Some(low), Some(close)] = prices else {
+        return Err("price not a positive number".into());
+    };
+    if open > high || open < low || close > high || close < low {
+        return Err("high and low do not hold the rest".into());
+    }
+    let volume = volume
+        .parse::<i64>()
+        .map_err(|_| format!("volume {volume}"))?;
+    Ok(Candle {
+        start,
+        open,
+        high,
+        low,
+        close,
+        volume,
+    })
+}
+
+pub fn parse_candles(body: &str) -> Result<Vec<Candle>, String> {
+    let root = Json::parse(body).map_err(|e| format!("candles: {e}"))?;
+    match field(&root, "status") {
+        Some(Json::String(s)) if s == "success" => {}
+        Some(Json::String(s)) => return Err(format!("candles: status {s}")),
+        _ => return Err("candles: no status".into()),
+    }
+    let Some(Json::Array(rows)) = field(&root, "data").and_then(|d| field(d, "candles")) else {
+        return Err("candles: no data.candles".into());
+    };
+    let mut out = Vec::with_capacity(rows.len());
+    for (i, row) in rows.iter().enumerate() {
+        out.push(candle(row).map_err(|e| format!("candles: row {i}: {e}"))?);
+    }
+    out.sort_by_key(|c| c.start);
+    Ok(out)
 }
 
 pub fn parse_search(body: &str) -> Result<Vec<Found>, String> {
@@ -353,20 +552,83 @@ impl Api {
         exchange: &str,
         expiry: &str,
     ) -> Result<Vec<Contract>, String> {
-        if !expiry
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        {
-            return Err(format!("options: {expiry}: not an expiry"));
-        }
-        let target = format!(
-            "{SEARCH}?query={}&exchanges={exchange}&segments=FO&instrument_types=CE,PE&expiry={expiry}&atm_offset=0&records=30",
-            escaped("options", underlying)?
-        );
+        let target = options_target(underlying, exchange, expiry)?;
         let body = self
             .get(&target)
             .await
             .map_err(|e| format!("options: {e}"))?;
         parse_options(&body)
+    }
+
+    pub async fn candles(
+        &self,
+        key: &str,
+        minutes: u32,
+        from: &str,
+        to: &str,
+    ) -> Result<Vec<Candle>, String> {
+        let date = |d: &str| d.len() == 10 && d.bytes().all(|b| b.is_ascii_digit() || b == b'-');
+        if !date(from) || !date(to) {
+            return Err(format!("candles: {from} to {to}: not dates"));
+        }
+        let target = format!("{CANDLES}/{}/minutes/{minutes}/{to}/{from}", keyed(key)?);
+        let body = self
+            .get(&target)
+            .await
+            .map_err(|e| format!("candles: {e}"))?;
+        parse_candles(&body)
+    }
+
+    pub async fn today(&self, key: &str, minutes: u32) -> Result<Vec<Candle>, String> {
+        let target = format!("{CANDLES}/intraday/{}/minutes/{minutes}", keyed(key)?);
+        let body = self
+            .get(&target)
+            .await
+            .map_err(|e| format!("candles: {e}"))?;
+        parse_candles(&body)
+    }
+
+    async fn answer(&self, method: Method, target: &str, body: &[u8]) -> Answer {
+        let Ok((mut c, _)) = connect_any(&self.h, &self.addrs, &self.url, &self.cfg).await else {
+            return Answer::Lost { sent: false };
+        };
+        let mut request = Request::new(method, target);
+        request.body = body;
+        let mut resp = Response::new();
+        let r = c.request(&request, &mut resp).await;
+        let _ = c.close().await;
+        match r {
+            Ok(()) => Answer::Response {
+                status: resp.status,
+                body: resp.body,
+            },
+            Err(_) => Answer::Lost { sent: true },
+        }
+    }
+}
+
+fn keyed(key: &str) -> Result<String, String> {
+    let fine = |b: u8| b.is_ascii_alphanumeric() || b == b'|' || b == b'_';
+    if key.is_empty() || !key.bytes().all(fine) {
+        return Err(format!("candles: {key}: not an instrument key"));
+    }
+    Ok(key.replace('|', "%7C"))
+}
+
+#[derive(Clone, Debug)]
+pub struct Fetcher(pub Rc<Api>);
+
+impl Fetch for Fetcher {
+    fn fetch(&self, r: venue::Request) -> impl Future<Output = Answer> + 'static {
+        let api = Rc::clone(&self.0);
+        async move {
+            let method = match r.method {
+                venue::Method::Get => Method::Get,
+                venue::Method::Post => Method::Post,
+                venue::Method::Put => Method::Put,
+                venue::Method::Delete => Method::Delete,
+            };
+            api.answer(method, &r.target, &r.body).await
+        }
     }
 }

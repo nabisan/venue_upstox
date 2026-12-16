@@ -3,12 +3,14 @@ use std::fmt::Write;
 use fixed::Rounding;
 use jsonaf::JsonOf;
 use protowire::{Error, Reader};
-use time_ns::Time;
+use time_ns::{Span, Time};
 use venue::{
     Adapter, Address, Amend, Caps, Chan, Command, Deny, Event, Fault, Flags, Frame, InstrumentId,
-    Kinds, Level, Link, MarketEvent, OrderEvent, Out, Px, Qty, Reject, Reply, Sep, SessionEvent,
-    Side, TradeId, Ts, Why,
+    Kinds, Level, Link, MarketEvent, Method, OrderEvent, Out, Px, Qty, Reject, Reply, Request,
+    Right, Sep, SessionEvent, Side, SubKey, TradeId, Ts, Why,
 };
+
+use crate::rest::{atm, atm_name, options_target, parse_options};
 
 pub const FEED: Chan = Chan(0);
 
@@ -44,6 +46,26 @@ pub struct Listing {
     pub tick: Px,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Lookup {
+    pub exchange: String,
+    pub segment: String,
+    pub expiry: String,
+}
+
+#[derive(JsonOf)]
+struct Unsub<'a> {
+    guid: &'a str,
+    method: &'a str,
+    data: Keys<'a>,
+}
+
+#[derive(JsonOf)]
+struct Keys<'a> {
+    #[json(rename = "instrumentKeys")]
+    keys: Vec<&'a str>,
+}
+
 #[derive(JsonOf)]
 struct Sub<'a> {
     guid: &'a str,
@@ -69,6 +91,12 @@ pub struct Feed {
     asks: Vec<Level>,
     seen: Vec<Option<i64>>,
     id: String,
+    live: Vec<bool>,
+    lookup: Option<Lookup>,
+    asked: Vec<(u64, SubKey)>,
+    requests: u64,
+    quiet: Option<Span>,
+    heard: Option<Time>,
 }
 
 fn wire(e: Error) -> Fault {
@@ -138,14 +166,44 @@ impl Feed {
             asks: Vec::new(),
             seen: vec![None; listings.len()],
             id: String::new(),
+            live: vec![true; listings.len()],
+            lookup: None,
+            asked: Vec::new(),
+            requests: 0,
+            quiet: None,
+            heard: None,
         })
+    }
+
+    pub fn with(listings: &[Listing], lookup: Lookup) -> Result<Feed, String> {
+        options_target("A", &lookup.exchange, &lookup.expiry)?;
+        let mut feed = Feed::new(listings)?;
+        feed.lookup = Some(lookup);
+        Ok(feed)
+    }
+
+    #[must_use]
+    pub fn quiet(mut self, limit: Span) -> Feed {
+        self.quiet = Some(limit);
+        self
     }
 
     pub fn listings(&self) -> &[Listing] {
         &self.listings
     }
 
-    fn subscribe(&mut self, out: &mut Out) {
+    fn subscribe(&mut self, one: Option<usize>, out: &mut Out) {
+        let keys: Vec<&str> = self
+            .listings
+            .iter()
+            .zip(&self.live)
+            .enumerate()
+            .filter(|&(i, (_, &live))| one.map_or(live, |o| o == i))
+            .map(|(_, (l, _))| l.key.as_str())
+            .collect();
+        if keys.is_empty() {
+            return;
+        }
         self.subs += 1;
         self.guid.clear();
         let _ = write!(self.guid, "sub-{}", self.subs);
@@ -153,10 +211,7 @@ impl Feed {
         let msg = Sub {
             guid: &self.guid,
             method: "sub",
-            data: SubData {
-                mode: "full",
-                keys: self.listings.iter().map(|l| l.key.as_str()).collect(),
-            },
+            data: SubData { mode: "full", keys },
         };
         match jsonaf::write(&msg, &mut self.sub) {
             Ok(()) => out.frames.push(FEED, Frame::Binary(self.sub.as_bytes())),
@@ -165,6 +220,120 @@ impl Feed {
                 Why::Fault(Fault::Protocol("subscribe: not encodable")),
             ),
         }
+    }
+
+    fn unsubscribe(&mut self, i: usize, out: &mut Out) {
+        self.subs += 1;
+        self.guid.clear();
+        let _ = write!(self.guid, "unsub-{}", self.subs);
+        self.sub.clear();
+        let msg = Unsub {
+            guid: &self.guid,
+            method: "unsub",
+            data: Keys {
+                keys: vec![self.listings[i].key.as_str()],
+            },
+        };
+        match jsonaf::write(&msg, &mut self.sub) {
+            Ok(()) => out.frames.push(FEED, Frame::Binary(self.sub.as_bytes())),
+            Err(_) => out.close(
+                FEED,
+                Why::Fault(Fault::Protocol("unsubscribe: not encodable")),
+            ),
+        }
+    }
+
+    fn start(&mut self, i: usize, out: &mut Out) {
+        if self.live[i] {
+            return;
+        }
+        self.live[i] = true;
+        self.seen[i] = None;
+        if self.up {
+            self.subscribe(Some(i), out);
+        }
+    }
+
+    fn gap(key: SubKey, now: Time, out: &mut Out) {
+        out.emit(Event::Market(MarketEvent::Gap {
+            key,
+            ts: Ts::local(now),
+        }));
+    }
+
+    fn want(&mut self, now: Time, key: SubKey, out: &mut Out) {
+        if let Some(i) = self.listings.iter().position(|l| l.id == key.instrument) {
+            self.start(i, out);
+            return;
+        }
+        let target = self.lookup.as_ref().and_then(|l| {
+            let (underlying, _) = atm_name(&key.instrument)?;
+            options_target(underlying, &l.exchange, &l.expiry).ok()
+        });
+        let Some(target) = target else {
+            Feed::gap(key, now, out);
+            return;
+        };
+        if self.asked.iter().any(|(_, asked)| *asked == key) {
+            return;
+        }
+        self.requests += 1;
+        self.asked.push((self.requests, key));
+        out.request(Request {
+            id: self.requests,
+            method: Method::Get,
+            target,
+            body: Vec::new(),
+        });
+    }
+
+    fn stop(&mut self, key: &SubKey, out: &mut Out) {
+        let Some(i) = self.listings.iter().position(|l| l.id == key.instrument) else {
+            return;
+        };
+        if !self.live[i] {
+            return;
+        }
+        self.live[i] = false;
+        if self.up {
+            self.unsubscribe(i, out);
+        }
+    }
+
+    fn found(&mut self, key: &SubKey, reply: Reply<'_>, out: &mut Out) -> Option<()> {
+        let Reply::Response { status: 200, body } = reply else {
+            return None;
+        };
+        let lookup = self.lookup.as_ref()?;
+        let (underlying, right) = atm_name(&key.instrument)?;
+        let contracts = parse_options(std::str::from_utf8(body).ok()?).ok()?;
+        let (call, put) = atm(&contracts, &lookup.segment, underlying).ok()?;
+        let contract = match right {
+            Right::Call => call,
+            Right::Put => put,
+        };
+        let venue = key.instrument.venue;
+        let (listing, instrument) = (
+            contract.listing(venue).ok()?,
+            contract.instrument(venue).ok()?,
+        );
+        let at = self.listings.iter().position(|l| l.key == listing.key);
+        let i = match at {
+            Some(i) if self.listings[i] == listing => i,
+            Some(_) => return None,
+            None if self.listings.len() == MAX_KEYS => return None,
+            None if self.listings.iter().any(|l| l.id == listing.id) => return None,
+            None => {
+                self.listings.push(listing);
+                self.seqs.push(0);
+                self.seen.push(None);
+                self.live.push(false);
+                self.listings.len() - 1
+            }
+        };
+        out.emit(Event::Instrument(instrument));
+        self.start(i, out);
+        Some(())
     }
 
     fn message(&mut self, now: Time, msg: &[u8], out: &mut Out) -> Result<(), Fault> {
@@ -210,6 +379,9 @@ impl Feed {
         let Some(i) = self.listings.iter().position(|l| l.key == key) else {
             return Err(Fault::Protocol("feed for an instrument not subscribed"));
         };
+        if !self.live[i] {
+            return Ok(());
+        }
         let Some(market) = market(feed)? else {
             return Ok(());
         };
@@ -333,10 +505,9 @@ impl Adapter for Feed {
             },
             Command::Amend { coid, .. } => OrderEvent::AmendRejected { coid, reason, ts },
             Command::Cancel { coid } => OrderEvent::CancelRejected { coid, reason, ts },
-            Command::CancelAll { .. }
-            | Command::Subscribe(_)
-            | Command::Unsubscribe(_)
-            | Command::Snapshot => return,
+            Command::Subscribe(key) => return self.want(now, key, out),
+            Command::Unsubscribe(key) => return self.stop(&key, out),
+            Command::CancelAll { .. } | Command::Snapshot => return,
         };
         out.emit(Event::Order(e));
     }
@@ -345,6 +516,7 @@ impl Adapter for Feed {
         if chan != FEED || !self.up {
             return;
         }
+        self.heard = Some(now);
         let r = match f {
             Frame::Binary(b) => self.message(now, b, out),
             Frame::Text(_) => Err(Fault::Protocol("text frame on the feed")),
@@ -362,13 +534,15 @@ impl Adapter for Feed {
         match link {
             Link::Up => {
                 self.up = true;
+                self.heard = Some(now);
                 self.seen.fill(None);
                 out.emit(Event::Session(SessionEvent::Up { ts }));
-                self.subscribe(out);
+                self.subscribe(None, out);
                 out.emit(Event::Session(SessionEvent::Ready { ts }));
             }
             Link::Down { why } => {
                 self.up = false;
+                self.heard = None;
                 out.emit(Event::Session(SessionEvent::Down {
                     why: Why::Link(why.clone()),
                     ts,
@@ -377,11 +551,26 @@ impl Adapter for Feed {
         }
     }
 
-    fn reply(&mut self, _: Time, _: u64, _: Reply<'_>, _: &mut Out) {}
+    fn reply(&mut self, now: Time, id: u64, reply: Reply<'_>, out: &mut Out) {
+        let Some(at) = self.asked.iter().position(|(asked, _)| *asked == id) else {
+            return;
+        };
+        let (_, key) = self.asked.swap_remove(at);
+        if self.found(&key, reply, out).is_none() {
+            Feed::gap(key, now, out);
+        }
+    }
 
-    fn tick(&mut self, _: Time, _: &mut Out) {}
+    fn tick(&mut self, now: Time, out: &mut Out) {
+        if self.deadline().is_some_and(|due| now >= due) {
+            self.heard = None;
+            out.close(FEED, Why::Heartbeat);
+        }
+    }
 
     fn deadline(&self) -> Option<Time> {
-        None
+        self.heard
+            .zip(self.quiet)
+            .map(|(heard, limit)| heard + limit)
     }
 }
