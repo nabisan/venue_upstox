@@ -7,7 +7,7 @@ use time_ns::Time;
 use venue::{
     Adapter, Address, Amend, Caps, Chan, Command, Deny, Event, Fault, Flags, Frame, InstrumentId,
     Kinds, Level, Link, MarketEvent, OrderEvent, Out, Px, Qty, Reject, Reply, Sep, SessionEvent,
-    Side, Ts, Why,
+    Side, TradeId, Ts, Why,
 };
 
 pub const FEED: Chan = Chan(0);
@@ -67,6 +67,8 @@ pub struct Feed {
     guid: String,
     sub: String,
     asks: Vec<Level>,
+    seen: Vec<Option<i64>>,
+    id: String,
 }
 
 fn wire(e: Error) -> Fault {
@@ -92,14 +94,11 @@ fn last(msg: &[u8], num: u32) -> Result<Option<&[u8]>, Fault> {
     Ok(found)
 }
 
-fn depth(feed: &[u8]) -> Result<Option<&[u8]>, Fault> {
+fn market(feed: &[u8]) -> Result<Option<&[u8]>, Fault> {
     let Some(full) = last(feed, 2)? else {
         return Ok(None);
     };
-    let Some(market) = last(full, 1)? else {
-        return Ok(None);
-    };
-    last(market, 2)
+    last(full, 1)
 }
 
 fn px(x: f64, tick: Px) -> Option<Px> {
@@ -137,6 +136,8 @@ impl Feed {
             guid: String::new(),
             sub: String::new(),
             asks: Vec::new(),
+            seen: vec![None; listings.len()],
+            id: String::new(),
         })
     }
 
@@ -209,9 +210,74 @@ impl Feed {
         let Some(i) = self.listings.iter().position(|l| l.key == key) else {
             return Err(Fault::Protocol("feed for an instrument not subscribed"));
         };
-        let Some(quotes) = depth(feed)? else {
+        let Some(market) = market(feed)? else {
             return Ok(());
         };
+        let (mut ltpc, mut quotes) = (None, None);
+        for f in Reader::new(market) {
+            let f = f.map_err(wire)?;
+            match f.num {
+                1 => ltpc = Some(f.bytes().map_err(wire)?),
+                2 => quotes = Some(f.bytes().map_err(wire)?),
+                _ => {}
+            }
+        }
+        if let Some(ltpc) = ltpc {
+            self.trade(i, ts.recv, ltpc, out)?;
+        }
+        if let Some(quotes) = quotes {
+            self.book(i, ts, quotes, out)?;
+        }
+        Ok(())
+    }
+
+    fn trade(&mut self, i: usize, now: Time, ltpc: &[u8], out: &mut Out) -> Result<(), Fault> {
+        let (mut ltp, mut ltt, mut ltq) = (0.0, 0, 0);
+        for f in Reader::new(ltpc) {
+            let f = f.map_err(wire)?;
+            match f.num {
+                1 => ltp = f.f64().map_err(wire)?,
+                2 => ltt = f.i64().map_err(wire)?,
+                3 => ltq = f.i64().map_err(wire)?,
+                _ => {}
+            }
+        }
+        let ns = ltt
+            .checked_mul(NS_PER_MS)
+            .filter(|_| ltt >= 0)
+            .ok_or(Fault::Protocol("ltt out of range"))?;
+        if ltq < 0 {
+            return Err(Fault::Protocol("ltpc: negative quantity"));
+        }
+        let before = self.seen[i];
+        if before.is_some_and(|seen| ltt <= seen) {
+            return Ok(());
+        }
+        self.seen[i] = Some(ltt);
+        if before.is_none() || ltq == 0 {
+            return Ok(());
+        }
+        let px = px(ltp, self.listings[i].tick).ok_or(Fault::Precision)?;
+        if !px.is_positive() {
+            return Err(Fault::Protocol("ltpc: price not positive"));
+        }
+        self.id.clear();
+        let _ = write!(self.id, "{ltt}");
+        out.emit(Event::Market(MarketEvent::Trade {
+            instrument: self.listings[i].id,
+            id: TradeId::new(&self.id).ok_or(Fault::Protocol("ltt out of range"))?,
+            px,
+            qty: Qty::from_int(ltq).ok_or(Fault::Precision)?,
+            aggressor: None,
+            ts: Ts {
+                venue: Some(Time::from_unix_ns(ns)),
+                recv: now,
+            },
+        }));
+        Ok(())
+    }
+
+    fn book(&mut self, i: usize, ts: Ts, quotes: &[u8], out: &mut Out) -> Result<(), Fault> {
         let tick = self.listings[i].tick;
         let mut levels = Vec::new();
         self.asks.clear();
@@ -296,6 +362,7 @@ impl Adapter for Feed {
         match link {
             Link::Up => {
                 self.up = true;
+                self.seen.fill(None);
                 out.emit(Event::Session(SessionEvent::Up { ts }));
                 self.subscribe(out);
                 out.emit(Event::Session(SessionEvent::Ready { ts }));

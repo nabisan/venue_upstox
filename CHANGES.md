@@ -1,5 +1,16 @@
 ## Unreleased
 
+## Release v0.2.0
+
+- `Feed` emits `MarketEvent::Trade` from the last trade of a market entry
+  (`ltpc`), before the entry's book. A trade is new when its time (`ltt`) is
+  past the last one met for that instrument; the first entry after a link up
+  sets the baseline and emits none. Price is `ltp` rounded to the tick,
+  quantity `ltq`, id `ltt` in milliseconds, no aggressor, venue time `ltt`.
+  An entry with no `ltq` emits none.
+- Faults: `ltpc: negative quantity`, `ltpc: price not positive`,
+  `ltt out of range`.
+
 ## Release v0.1.2
 
 - Depend on venue v0.4.0. `CAPS.kinds` says `stop: false` and `trail: false`:

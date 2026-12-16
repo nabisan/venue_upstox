@@ -57,23 +57,36 @@ fn quote(w: &mut Writer, (bq, bp, aq, ap): Quote) {
     });
 }
 
-fn market(w: &mut Writer, quotes: &[Quote]) {
+type Last = (f64, i64, i64);
+
+fn traded(w: &mut Writer, last: Option<Last>, quotes: Option<&[Quote]>) {
     w.message(2, |full| {
         full.message(1, |ff| {
-            ff.message(1, |ltpc| {
-                ltpc.double(1, 1000.5);
-                ltpc.int64(2, NOW_MS - 40);
-            });
-            ff.message(2, |level| {
-                for q in quotes {
-                    quote(level, *q);
-                }
-            });
+            if let Some((ltp, ltt, ltq)) = last {
+                ff.message(1, |ltpc| {
+                    ltpc.double(1, ltp);
+                    ltpc.int64(2, ltt);
+                    if ltq != 0 {
+                        ltpc.int64(3, ltq);
+                    }
+                });
+            }
+            if let Some(quotes) = quotes {
+                ff.message(2, |level| {
+                    for q in quotes {
+                        quote(level, *q);
+                    }
+                });
+            }
             ff.double(5, 1000.31);
             ff.int64(6, 4_500_000);
         });
     });
     w.varint(4, 1);
+}
+
+fn market(w: &mut Writer, quotes: &[Quote]) {
+    traded(w, Some((1000.5, NOW_MS - 40, 0)), Some(quotes));
 }
 
 type Build<'a> = &'a dyn Fn(&mut Writer);
@@ -121,6 +134,20 @@ fn show(out: &mut Out) {
                     };
                     println!("  {side} {} x {}", l.px, l.qty);
                 }
+            }
+            Event::Market(MarketEvent::Trade {
+                instrument,
+                id,
+                px,
+                qty,
+                aggressor,
+                ts,
+            }) => {
+                let venue = ts.venue.map_or("-".to_owned(), |t| t.to_string());
+                println!(
+                    "trade {} id {id} {px} x {qty} aggressor {aggressor:?} venue {venue} recv {}",
+                    instrument.symbol, ts.recv
+                );
             }
             other => println!("{other:?}"),
         }
@@ -423,6 +450,323 @@ pub fn orders_denied() {
     );
 }
 
+const T0: i64 = NOW_MS - 400;
+const ONE: [Quote; 1] = [(1, 1000.0, 2, 1000.05)];
+
+fn tick(f: &mut Feed, out: &mut Out, name: &str, feeds: &[(&str, Build<'_>)]) {
+    f.frame(at(1), FEED, Frame::Binary(&response(1, feeds)), out);
+    println!("{name}:");
+    show(out);
+}
+
+pub fn trades() {
+    let mut f = feed();
+    let mut out = Out::default();
+    up(&mut f, &mut out);
+    let cases: [(&str, Option<Last>, bool); 11] = [
+        ("first message", Some((1000.0, T0, 5)), true),
+        ("ltt forward", Some((1000.05, T0 + 100, 12)), true),
+        ("same ltt", Some((1000.05, T0 + 100, 12)), true),
+        (
+            "same ltt, other price and quantity",
+            Some((1000.1, T0 + 100, 9)),
+            true,
+        ),
+        ("ltt back", Some((1000.0, T0 + 50, 4)), true),
+        (
+            "ltt forward, no quantity",
+            Some((1000.0, T0 + 200, 0)),
+            true,
+        ),
+        (
+            "that ltt again, with a quantity",
+            Some((1000.0, T0 + 200, 7)),
+            true,
+        ),
+        ("no ltpc", None, true),
+        (
+            "ltt forward after no ltpc",
+            Some((999.95, T0 + 300, 3)),
+            true,
+        ),
+        ("price off the tick", Some((1000.07, T0 + 310, 1)), true),
+        ("ltpc without depth", Some((1000.1, T0 + 320, 2)), false),
+    ];
+    for (name, last, book) in cases {
+        let quotes = book.then_some(&ONE[..]);
+        tick(
+            &mut f,
+            &mut out,
+            name,
+            &[(HDFCBANK, &|w| traded(w, last, quotes))],
+        );
+    }
+    expect!(
+        r"
+        first message:
+        book HDFCBANK seq 1 snapshot true venue 2027-01-15T08:00:00.250000000Z
+          bid 1000.000000000 x 1.000000000
+          ask 1000.050000000 x 2.000000000
+        ltt forward:
+        trade HDFCBANK id 1799999999950 1000.050000000 x 12.000000000 aggressor None venue 2027-01-15T07:59:59.950000000Z recv 2027-01-15T08:00:01.000000000Z
+        book HDFCBANK seq 2 snapshot true venue 2027-01-15T08:00:00.250000000Z
+          bid 1000.000000000 x 1.000000000
+          ask 1000.050000000 x 2.000000000
+        same ltt:
+        book HDFCBANK seq 3 snapshot true venue 2027-01-15T08:00:00.250000000Z
+          bid 1000.000000000 x 1.000000000
+          ask 1000.050000000 x 2.000000000
+        same ltt, other price and quantity:
+        book HDFCBANK seq 4 snapshot true venue 2027-01-15T08:00:00.250000000Z
+          bid 1000.000000000 x 1.000000000
+          ask 1000.050000000 x 2.000000000
+        ltt back:
+        book HDFCBANK seq 5 snapshot true venue 2027-01-15T08:00:00.250000000Z
+          bid 1000.000000000 x 1.000000000
+          ask 1000.050000000 x 2.000000000
+        ltt forward, no quantity:
+        book HDFCBANK seq 6 snapshot true venue 2027-01-15T08:00:00.250000000Z
+          bid 1000.000000000 x 1.000000000
+          ask 1000.050000000 x 2.000000000
+        that ltt again, with a quantity:
+        book HDFCBANK seq 7 snapshot true venue 2027-01-15T08:00:00.250000000Z
+          bid 1000.000000000 x 1.000000000
+          ask 1000.050000000 x 2.000000000
+        no ltpc:
+        book HDFCBANK seq 8 snapshot true venue 2027-01-15T08:00:00.250000000Z
+          bid 1000.000000000 x 1.000000000
+          ask 1000.050000000 x 2.000000000
+        ltt forward after no ltpc:
+        trade HDFCBANK id 1800000000150 999.950000000 x 3.000000000 aggressor None venue 2027-01-15T08:00:00.150000000Z recv 2027-01-15T08:00:01.000000000Z
+        book HDFCBANK seq 9 snapshot true venue 2027-01-15T08:00:00.250000000Z
+          bid 1000.000000000 x 1.000000000
+          ask 1000.050000000 x 2.000000000
+        price off the tick:
+        trade HDFCBANK id 1800000000160 1000.050000000 x 1.000000000 aggressor None venue 2027-01-15T08:00:00.160000000Z recv 2027-01-15T08:00:01.000000000Z
+        book HDFCBANK seq 10 snapshot true venue 2027-01-15T08:00:00.250000000Z
+          bid 1000.000000000 x 1.000000000
+          ask 1000.050000000 x 2.000000000
+        ltpc without depth:
+        trade HDFCBANK id 1800000000170 1000.100000000 x 2.000000000 aggressor None venue 2027-01-15T08:00:00.170000000Z recv 2027-01-15T08:00:01.000000000Z
+        "
+    );
+}
+
+pub fn trades_by_listing() {
+    let mut f = feed();
+    let mut out = Out::default();
+    up(&mut f, &mut out);
+    let sbin: [Quote; 1] = [(10, 812.5, 20, 812.55)];
+    tick(
+        &mut f,
+        &mut out,
+        "first of HDFCBANK",
+        &[(HDFCBANK, &|w| traded(w, Some((1000.0, T0, 5)), Some(&ONE)))],
+    );
+    tick(
+        &mut f,
+        &mut out,
+        "first of SBIN, HDFCBANK forward",
+        &[
+            (SBIN, &|w| {
+                traded(w, Some((812.5, T0 + 100, 30)), Some(&sbin));
+            }),
+            (HDFCBANK, &|w| {
+                traded(w, Some((1000.05, T0 + 100, 6)), Some(&ONE));
+            }),
+        ],
+    );
+    tick(
+        &mut f,
+        &mut out,
+        "both forward, SBIN twice",
+        &[
+            (SBIN, &|w| {
+                traded(w, Some((812.55, T0 + 200, 40)), Some(&sbin));
+            }),
+            (HDFCBANK, &|w| {
+                traded(w, Some((1000.0, T0 + 150, 7)), Some(&ONE));
+            }),
+            (SBIN, &|w| {
+                traded(w, Some((812.5, T0 + 250, 50)), Some(&sbin));
+            }),
+        ],
+    );
+    expect!(
+        r"
+        first of HDFCBANK:
+        book HDFCBANK seq 1 snapshot true venue 2027-01-15T08:00:00.250000000Z
+          bid 1000.000000000 x 1.000000000
+          ask 1000.050000000 x 2.000000000
+        first of SBIN, HDFCBANK forward:
+        book SBIN seq 1 snapshot true venue 2027-01-15T08:00:00.250000000Z
+          bid 812.500000000 x 10.000000000
+          ask 812.550000000 x 20.000000000
+        trade HDFCBANK id 1799999999950 1000.050000000 x 6.000000000 aggressor None venue 2027-01-15T07:59:59.950000000Z recv 2027-01-15T08:00:01.000000000Z
+        book HDFCBANK seq 2 snapshot true venue 2027-01-15T08:00:00.250000000Z
+          bid 1000.000000000 x 1.000000000
+          ask 1000.050000000 x 2.000000000
+        both forward, SBIN twice:
+        trade SBIN id 1800000000050 812.550000000 x 40.000000000 aggressor None venue 2027-01-15T08:00:00.050000000Z recv 2027-01-15T08:00:01.000000000Z
+        book SBIN seq 2 snapshot true venue 2027-01-15T08:00:00.250000000Z
+          bid 812.500000000 x 10.000000000
+          ask 812.550000000 x 20.000000000
+        trade HDFCBANK id 1800000000000 1000.000000000 x 7.000000000 aggressor None venue 2027-01-15T08:00:00.000000000Z recv 2027-01-15T08:00:01.000000000Z
+        book HDFCBANK seq 3 snapshot true venue 2027-01-15T08:00:00.250000000Z
+          bid 1000.000000000 x 1.000000000
+          ask 1000.050000000 x 2.000000000
+        trade SBIN id 1800000000100 812.500000000 x 50.000000000 aggressor None venue 2027-01-15T08:00:00.100000000Z recv 2027-01-15T08:00:01.000000000Z
+        book SBIN seq 3 snapshot true venue 2027-01-15T08:00:00.250000000Z
+          bid 812.500000000 x 10.000000000
+          ask 812.550000000 x 20.000000000
+        "
+    );
+}
+
+pub fn trades_after_up() {
+    let mut f = feed();
+    let mut out = Out::default();
+    up(&mut f, &mut out);
+    let one = |name: &str, f: &mut Feed, out: &mut Out, last: Last| {
+        tick(
+            f,
+            out,
+            name,
+            &[(HDFCBANK, &|w| traded(w, Some(last), Some(&ONE)))],
+        );
+    };
+    one("first message", &mut f, &mut out, (1000.0, T0, 5));
+    one("ltt forward", &mut f, &mut out, (1000.05, T0 + 100, 12));
+    f.link(
+        at(2),
+        FEED,
+        &Link::Down {
+            why: "closed".to_owned(),
+        },
+        &mut out,
+    );
+    f.link(at(3), FEED, &Link::Up, &mut out);
+    out.clear();
+    one(
+        "first after up, ltt forward",
+        &mut f,
+        &mut out,
+        (1000.1, T0 + 200, 8),
+    );
+    one("ltt forward", &mut f, &mut out, (1000.0, T0 + 300, 9));
+    expect!(
+        r"
+        first message:
+        book HDFCBANK seq 1 snapshot true venue 2027-01-15T08:00:00.250000000Z
+          bid 1000.000000000 x 1.000000000
+          ask 1000.050000000 x 2.000000000
+        ltt forward:
+        trade HDFCBANK id 1799999999950 1000.050000000 x 12.000000000 aggressor None venue 2027-01-15T07:59:59.950000000Z recv 2027-01-15T08:00:01.000000000Z
+        book HDFCBANK seq 2 snapshot true venue 2027-01-15T08:00:00.250000000Z
+          bid 1000.000000000 x 1.000000000
+          ask 1000.050000000 x 2.000000000
+        first after up, ltt forward:
+        book HDFCBANK seq 3 snapshot true venue 2027-01-15T08:00:00.250000000Z
+          bid 1000.000000000 x 1.000000000
+          ask 1000.050000000 x 2.000000000
+        ltt forward:
+        trade HDFCBANK id 1800000000150 1000.000000000 x 9.000000000 aggressor None venue 2027-01-15T08:00:00.150000000Z recv 2027-01-15T08:00:01.000000000Z
+        book HDFCBANK seq 4 snapshot true venue 2027-01-15T08:00:00.250000000Z
+          bid 1000.000000000 x 1.000000000
+          ask 1000.050000000 x 2.000000000
+        "
+    );
+}
+
+pub fn trade_faults() {
+    let cases: [(&str, Last, Last); 10] = [
+        ("negative quantity", (1000.0, T0, 5), (1000.0, T0 + 1, -5)),
+        (
+            "negative quantity first",
+            (1000.0, T0, -5),
+            (1000.0, T0 + 1, 5),
+        ),
+        (
+            "negative quantity, same ltt",
+            (1000.0, T0, 5),
+            (1000.0, T0, -5),
+        ),
+        ("zero price", (1000.0, T0, 5), (0.0, T0 + 1, 5)),
+        ("negative price", (1000.0, T0, 5), (-1000.0, T0 + 1, 5)),
+        (
+            "price under half a tick",
+            (1000.0, T0, 5),
+            (0.02, T0 + 1, 5),
+        ),
+        ("nan price", (1000.0, T0, 5), (f64::NAN, T0 + 1, 5)),
+        ("negative ltt", (1000.0, T0, 5), (1000.0, -1, 5)),
+        ("ltt past the range", (1000.0, T0, 5), (1000.0, i64::MAX, 5)),
+        (
+            "quantity past the range",
+            (1000.0, T0, 5),
+            (1000.0, T0 + 1, i64::MAX),
+        ),
+    ];
+    for (name, first, second) in cases {
+        let mut f = feed();
+        let mut out = Out::default();
+        up(&mut f, &mut out);
+        for last in [first, second] {
+            let msg = response(1, &[(HDFCBANK, &|w| traded(w, Some(last), None))]);
+            f.frame(at(1), FEED, Frame::Binary(&msg), &mut out);
+        }
+        print!("{name}: ");
+        show(&mut out);
+    }
+    let quiet: [(&str, Last, Last); 3] = [
+        ("zero price first", (0.0, T0, 5), (1000.0, T0 + 1, 5)),
+        ("nan price, same ltt", (1000.0, T0, 5), (f64::NAN, T0, 5)),
+        ("zero price, no quantity", (1000.0, T0, 5), (0.0, T0 + 1, 0)),
+    ];
+    for (name, first, second) in quiet {
+        let mut f = feed();
+        let mut out = Out::default();
+        up(&mut f, &mut out);
+        for last in [first, second] {
+            let msg = response(1, &[(HDFCBANK, &|w| traded(w, Some(last), None))]);
+            f.frame(at(1), FEED, Frame::Binary(&msg), &mut out);
+        }
+        println!("{name}:");
+        show(&mut out);
+    }
+    let mut f = feed();
+    let mut out = Out::default();
+    up(&mut f, &mut out);
+    let wrong = response(
+        1,
+        &[(HDFCBANK, &|w| {
+            w.message(2, |full| full.message(1, |ff| ff.int64(1, 7)));
+        })],
+    );
+    f.frame(at(1), FEED, Frame::Binary(&wrong), &mut out);
+    print!("ltpc as a number: ");
+    show(&mut out);
+    expect!(
+        r#"
+        negative quantity: close Chan(Chan(0), Fault(Protocol("ltpc: negative quantity")))
+        negative quantity first: close Chan(Chan(0), Fault(Protocol("ltpc: negative quantity")))
+        negative quantity, same ltt: close Chan(Chan(0), Fault(Protocol("ltpc: negative quantity")))
+        zero price: close Chan(Chan(0), Fault(Protocol("ltpc: price not positive")))
+        negative price: close Chan(Chan(0), Fault(Protocol("ltpc: price not positive")))
+        price under half a tick: close Chan(Chan(0), Fault(Protocol("ltpc: price not positive")))
+        nan price: close Chan(Chan(0), Fault(Precision))
+        negative ltt: close Chan(Chan(0), Fault(Protocol("ltt out of range")))
+        ltt past the range: close Chan(Chan(0), Fault(Protocol("ltt out of range")))
+        quantity past the range: close Chan(Chan(0), Fault(Precision))
+        zero price first:
+        trade HDFCBANK id 1799999999851 1000.000000000 x 5.000000000 aggressor None venue 2027-01-15T07:59:59.851000000Z recv 2027-01-15T08:00:01.000000000Z
+        nan price, same ltt:
+        zero price, no quantity:
+        ltpc as a number: close Chan(Chan(0), Fault(Protocol("protobuf: field has an unexpected wire type")))
+        "#
+    );
+}
+
 expect_test::main!(
     subscribe,
     full_feed,
@@ -431,4 +775,8 @@ expect_test::main!(
     faults,
     down,
     orders_denied,
+    trades,
+    trades_by_listing,
+    trades_after_up,
+    trade_faults,
 );
